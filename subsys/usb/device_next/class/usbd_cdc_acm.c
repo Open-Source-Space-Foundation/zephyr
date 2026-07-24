@@ -383,6 +383,10 @@ static void usbd_cdc_acm_disable(struct usbd_class_data *const c_data)
 
 	atomic_clear_bit(&data->state, CDC_ACM_CLASS_ENABLED);
 	atomic_clear_bit(&data->state, CDC_ACM_CLASS_SUSPENDED);
+	/* Clear TX_FIFO_BUSY on disable so a stuck IN transfer does not block
+	 * the TX path after the host reconnects and re-enables the class.
+	 */
+	atomic_clear_bit(&data->state, CDC_ACM_TX_FIFO_BUSY);
 	LOG_INF("Configuration disabled");
 }
 
@@ -653,6 +657,13 @@ static void cdc_acm_tx_fifo_handler(struct k_work *work)
 
 	if (atomic_test_and_set_bit(&data->state, CDC_ACM_TX_FIFO_BUSY)) {
 		LOG_DBG("TX transfer already in progress");
+		/* Reschedule if data is waiting - guards against a stuck IN transfer
+		 * where the host stops issuing IN tokens (e.g. macOS flow-control).
+		 * The retry is a no-op once the completion fires and clears BUSY.
+		 */
+		if (!ring_buf_is_empty(data->tx_fifo.rb)) {
+			cdc_acm_work_schedule(&data->tx_fifo_work, K_MSEC(10));
+		}
 		return;
 	}
 
